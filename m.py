@@ -114,6 +114,16 @@ with st.expander("Advanced: sheet & column mapping (auto-detected — override o
             cols,
             index=cols.index(guess_column(cols, ["PNL", "P&L", "PnL"])),
         )
+        leg_id_col = st.selectbox(
+            "Leg ID column",
+            cols,
+            index=cols.index(guess_column(cols, ["Leg ID", "LegID", "Leg Id"])),
+        )
+        tx_col = st.selectbox(
+            "Txn (BUY/SELL) column",
+            cols,
+            index=cols.index(guess_column(cols, ["Tx", "Txn", "Transaction Type", "Buy/Sell", "Side"])),
+        )
 
     status_values = sorted(df[status_col].dropna().astype(str).unique().tolist())
     # Default to both "Completed" and "EntryCompleted" when present — a leg that only
@@ -131,10 +141,18 @@ with st.expander("Advanced: sheet & column mapping (auto-detected — override o
 
 # ---- Prepare working data ----
 work = df[
-    [portfolio_col, user_id_col, user_name_col, time_col, exit_time_col, exit_type_col, pnl_col, status_col]
+    [portfolio_col, user_id_col, user_name_col, time_col, exit_time_col, exit_type_col, pnl_col, status_col, leg_id_col, tx_col]
 ].copy()
-work.columns = ["Portfolio Name", "User ID", "User Name", "Entry Time", "Exit Time", "Exit Type", "PNL", "Status"]
+work.columns = ["Portfolio Name", "User ID", "User Name", "Entry Time", "Exit Time", "Exit Type", "PNL", "Status", "Leg ID", "Tx"]
 work = work.dropna(subset=["Portfolio Name", "User ID", "Entry Time", "Status"])
+
+
+def norm_id(series):
+    """Leg IDs may be 1330 in one sheet and 1330.0 / ' 1330' in another — compare as clean text."""
+    return series.astype(str).str.strip().str.replace(r"\.0+$", "", regex=True)
+
+
+work["Leg ID"] = norm_id(work["Leg ID"])
 # Strip stray whitespace so joins against other sheets/files (Grid Log, MultiLeg Orders)
 # match on value, not on incidental leading/trailing spaces.
 work["Portfolio Name"] = work["Portfolio Name"].astype(str).str.strip()
@@ -163,6 +181,57 @@ if work.empty:
     st.error("No usable rows after parsing Entry Time. Check the column mapping above.")
     st.stop()
 
+# =========================================================================
+# Real entry DATE of every leg: the Legs sheet only has a time of day, so a leg that
+# executed the next day (e.g. 09:00:02) looks earlier than one entered the evening
+# before. The 'MultiLeg Orders' sheet carries the date, found by Leg ID. From here on
+# Entry / Exit times are full date+time values (the report still displays HH:MM:SS).
+# =========================================================================
+BASE_DATE = pd.Timestamp("1900-01-01")
+leg_date_map = {}
+mlo_leg_sheet = next((s for s in sheet_names if "multileg" in s.lower()), None)
+if mlo_leg_sheet is None:
+    st.warning("No 'MultiLeg Orders' sheet found — leg dates unavailable, all legs are treated as the same day.")
+else:
+    _mlo = xls.parse(mlo_leg_sheet)
+    _mlo.columns = [str(c).strip() for c in _mlo.columns]
+    _mlo_cols = list(_mlo.columns)
+    with st.expander("MultiLeg Orders — Leg ID & date mapping (gives each leg its real entry date)"):
+        lc1, lc2 = st.columns(2)
+        with lc1:
+            mlo_leg_id_col = st.selectbox(
+                "Leg ID column",
+                _mlo_cols,
+                index=_mlo_cols.index(guess_column(_mlo_cols, ["Leg ID", "LegID", "Leg Id"])),
+                key="mlo_leg_id_col",
+            )
+        with lc2:
+            mlo_date_col = st.selectbox(
+                "Date / time column",
+                _mlo_cols,
+                index=_mlo_cols.index(guess_column(_mlo_cols, ["Entry Time", "Order Time", "Order Entry Time", "Date", "Time"])),
+                key="mlo_date_col",
+            )
+        mlo_dayfirst = st.checkbox("Dates are day-first (DD-MM-YYYY)", value=True, key="mlo_dayfirst")
+    _dates = pd.to_datetime(_mlo[mlo_date_col], errors="coerce", dayfirst=mlo_dayfirst, format="mixed").dt.normalize()
+    _ids = norm_id(_mlo[mlo_leg_id_col])
+    # earliest date seen for a leg = the day it was entered
+    leg_date_map = pd.DataFrame({"id": _ids, "d": _dates}).dropna().groupby("id")["d"].min().to_dict()
+    if leg_date_map:
+        st.caption(
+            f"Leg dates found for {len(leg_date_map):,} legs "
+            f"({min(leg_date_map.values()).date()} → {max(leg_date_map.values()).date()})."
+        )
+    else:
+        st.warning("No dates could be read from the chosen MultiLeg Orders date column — check the mapping.")
+
+work["Entry Date"] = work["Leg ID"].map(leg_date_map)
+_no_date = work["Entry Date"].isna()
+if leg_date_map and _no_date.any():
+    st.warning(f"{int(_no_date.sum())} leg(s) were not found in MultiLeg Orders by Leg ID; they are treated as the base day.")
+work["Entry Date"] = work["Entry Date"].fillna(BASE_DATE)
+work["Entry Time Parsed"] = work["Entry Date"] + (work["Entry Time Parsed"] - BASE_DATE)
+
 # ---- Start: per portfolio, earliest Entry Time among Status-filtered rows, and its user ----
 idx_min = work.groupby("Portfolio Name")["Entry Time Parsed"].idxmin()
 start_found = work.loc[idx_min, ["Portfolio Name", "User ID", "Entry Time Parsed"]].copy()
@@ -177,9 +246,16 @@ start_found["Start Time"] = start_found["Start Time"].dt.strftime("%H:%M:%S")
 #      exiting all their legs — and that user (End User ID) + Exit Type is shown alongside it.
 #   This is independent of Max Portfolio User ID (that's a separate ranking, used only for PnL).
 # =========================================================================
-exit_work = work.copy()
+# Exit Type / Exit Time come only from SELL legs — BUY (hedge) legs are ignored here.
+exit_work = work[work["Tx"].astype(str).str.strip().str.upper().str.startswith("S")].copy()
 exit_work["Exit Time Parsed"] = parse_time_column(exit_work["Exit Time"])
 exit_work = exit_work.dropna(subset=["Exit Time Parsed"])
+# Exit carries no date either: assume the leg's entry day, and if that lands before its
+# entry (compared to the second) the exit happened after midnight -> next day.
+_exit_dt = exit_work["Entry Date"] + (exit_work["Exit Time Parsed"] - BASE_DATE)
+exit_work["Exit Time Parsed"] = _exit_dt.where(
+    _exit_dt >= exit_work["Entry Time Parsed"].dt.floor("s"), _exit_dt + pd.Timedelta(days=1)
+)
 
 end_found = pd.DataFrame(columns=["Portfolio Name", "End User ID", "End Time", "End User Exit Type"])
 if not exit_work.empty:
@@ -379,16 +455,60 @@ else:
     # portfolio with "Combined SL".
     # =====================================================================
     st.subheader("Grid Log — Combined SL override (optional)")
-    grid_log_file = st.file_uploader("Upload the Grid Log CSV file", type=["csv"], key="grid_log_file")
+    grid_log_files = st.file_uploader(
+        "Upload the Grid Log CSV file(s) — one per day; the date is read from each file name",
+        type=["csv"],
+        accept_multiple_files=True,
+        key="grid_log_file",
+    )
 
-    if grid_log_file is not None:
-        try:
-            grid_df = pd.read_csv(grid_log_file)
-        except Exception as e:
-            st.error(f"Could not read the Grid Log file: {e}")
-            grid_df = None
+    def date_from_filename(name):
+        """Find a date in a file name: YYYY-MM-DD / YYYYMMDD first, then DD-MM-YYYY / DDMMYYYY."""
+        for pattern, order in (
+            (r"(?<!\d)(\d{4})[-_.]?(\d{2})[-_.]?(\d{2})(?!\d)", "ymd"),
+            (r"(?<!\d)(\d{2})[-_.]?(\d{2})[-_.]?(\d{4})(?!\d)", "dmy"),
+        ):
+            for m in re.finditer(pattern, name):
+                a, b, c = (int(g) for g in m.groups())
+                y, mo, d = (a, b, c) if order == "ymd" else (c, b, a)
+                try:
+                    return pd.Timestamp(year=y, month=mo, day=d)
+                except ValueError:
+                    continue
+        return pd.NaT
 
-        if grid_df is not None:
+    grid_df = None
+    if grid_log_files:
+        frames, file_summary = [], []
+        for f in grid_log_files:
+            try:
+                part = pd.read_csv(f)
+            except Exception as e:
+                st.error(f"Could not read the Grid Log file '{f.name}': {e}")
+                continue
+            log_date = date_from_filename(f.name)
+            part["Log Date"] = log_date
+            part["Source File"] = f.name
+            frames.append(part)
+            file_summary.append(
+                {"File": f.name, "Date": log_date.date() if pd.notna(log_date) else "not found", "Rows": len(part)}
+            )
+        if frames:
+            grid_df = pd.concat(frames, ignore_index=True)
+            st.dataframe(pd.DataFrame(file_summary), use_container_width=True)
+
+    ignore_window = False
+    if grid_df is not None:
+        ignore_window = st.checkbox(
+            "Don't limit Combined SL to the user's entry→exit window",
+            value=bool(grid_df["Log Date"].isna().any()),
+            help="Legs now carry real dates, and Grid Log dates come from the file names, so the window check is "
+                 "date-aware. Tick this only if a Grid Log file name has no date; then any Combined SL line "
+                 "for that portfolio + user counts and the latest one wins.",
+        )
+
+    if grid_df is not None:
+        if True:
             grid_df.columns = [str(c).strip() for c in grid_df.columns]
             grid_cols = list(grid_df.columns)
 
@@ -423,8 +543,8 @@ else:
                         key="grid_portfolio_col",
                     )
 
-            grid_work = grid_df[[grid_time_col, grid_message_col, grid_user_col, grid_portfolio_col]].copy()
-            grid_work.columns = ["Time", "Message", "User ID", "Portfolio Name"]
+            grid_work = grid_df[[grid_time_col, grid_message_col, grid_user_col, grid_portfolio_col, "Log Date"]].copy()
+            grid_work.columns = ["Time", "Message", "User ID", "Portfolio Name", "Log Date"]
             grid_work = grid_work.dropna(subset=["Time", "Message", "User ID", "Portfolio Name"])
             grid_work["Message"] = grid_work["Message"].astype(str)
             grid_work["User ID"] = grid_work["User ID"].astype(str).str.strip()
@@ -439,7 +559,11 @@ else:
             # (e.g. "16:20:25", no milliseconds) — so floor the Grid Log timestamp to
             # the same second-level precision before comparing, instead of comparing
             # at millisecond precision the report never actually shows. ----
-            grid_work["Time Parsed"] = parse_time_column(grid_time_str).dt.floor("s")
+            # Full date+time: the file-name date plus the time of day (undated files -> base day).
+            grid_work["Time Parsed"] = (
+                grid_work["Log Date"].fillna(BASE_DATE)
+                + (parse_time_column(grid_time_str) - BASE_DATE)
+            ).dt.floor("s")
 
             # ---- Only rows where "Combined SL" is at the START of the message — this
             # excludes unrelated lines like "Start Monitoring ... FOR Combined SL" where
@@ -473,13 +597,17 @@ else:
             combined_sl_rows["User Exit Time"] = pd.to_datetime(
                 combined_sl_rows["User Exit Time"], errors="coerce"
             ).dt.floor("s")
+            t, t_in, t_out = (
+                combined_sl_rows["Time Parsed"],
+                combined_sl_rows["User Entry Time"],
+                combined_sl_rows["User Exit Time"],
+            )
+            known_user = t_in.notna() & t_out.notna()
+            in_window = known_user if ignore_window else (known_user & (t >= t_in) & (t <= t_out))
+            combined_sl_rows = combined_sl_rows[in_window]
             combined_sl_rows = combined_sl_rows[
-                combined_sl_rows["User Entry Time"].notna()
-                & combined_sl_rows["User Exit Time"].notna()
-                & (combined_sl_rows["Time Parsed"] >= combined_sl_rows["User Entry Time"])
-                & (combined_sl_rows["Time Parsed"] <= combined_sl_rows["User Exit Time"])
+                ["Portfolio Name", "User ID", "Log Date", "Time", "Time Parsed", "Message"]
             ]
-            combined_sl_rows = combined_sl_rows[["Portfolio Name", "User ID", "Time", "Time Parsed", "Message"]]
 
             # ---- If a (Portfolio, User) has more than one valid Combined SL line, use
             # the LATEST one — the trigger closest to their actual exit. The text shown
@@ -503,7 +631,9 @@ else:
             def make_combined_sl_applier(user_col, value_col):
                 def apply_combined_sl(row):
                     key = (row["Portfolio Name"], row[user_col])
-                    if key in combined_sl_pairs:
+                    # A portfolio in profit can't have exited on a Combined SL: keep the
+                    # last SELL leg's own exit type.
+                    if key in combined_sl_pairs and row["PnL"] <= 0:
                         return combined_sl_text[key]
                     return row[value_col]
                 return apply_combined_sl
