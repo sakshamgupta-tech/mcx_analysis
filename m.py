@@ -119,6 +119,19 @@ with st.expander("Advanced: sheet & column mapping (auto-detected — override o
             cols,
             index=cols.index(guess_column(cols, ["Leg ID", "LegID", "Leg Id"])),
         )
+        # Strategy Tag lives in column G of the Legs sheet; fall back to that position
+        # if no header says "Strategy".
+        _tag_guess = next((c for c in cols if "strategy" in c.lower()), cols[min(6, len(cols) - 1)])
+        strategy_tag_col = st.selectbox(
+            "Strategy Tag column (Legs sheet, col G)",
+            cols,
+            index=cols.index(_tag_guess),
+        )
+        lots_col = st.selectbox(
+            "Lots column",
+            cols,
+            index=cols.index(guess_column(cols, ["Lots", "Lot", "Lot Size"])),
+        )
         tx_col = st.selectbox(
             "Txn (BUY/SELL) column",
             cols,
@@ -141,9 +154,10 @@ with st.expander("Advanced: sheet & column mapping (auto-detected — override o
 
 # ---- Prepare working data ----
 work = df[
-    [portfolio_col, user_id_col, user_name_col, time_col, exit_time_col, exit_type_col, pnl_col, status_col, leg_id_col, tx_col]
+    [portfolio_col, user_id_col, user_name_col, time_col, exit_time_col, exit_type_col, pnl_col, status_col, leg_id_col, tx_col, strategy_tag_col, lots_col]
 ].copy()
-work.columns = ["Portfolio Name", "User ID", "User Name", "Entry Time", "Exit Time", "Exit Type", "PNL", "Status", "Leg ID", "Tx"]
+work.columns = ["Portfolio Name", "User ID", "User Name", "Entry Time", "Exit Time", "Exit Type", "PNL", "Status", "Leg ID", "Tx", "Strategy Tag", "Lots"]
+work["Lots"] = pd.to_numeric(work["Lots"], errors="coerce")
 work = work.dropna(subset=["Portfolio Name", "User ID", "Entry Time", "Status"])
 
 
@@ -384,8 +398,39 @@ else:
                 user_of_portfolio[p] = u
         unassigned -= got
 
+    # ---- If the assigned (ranked) user has NO executed SELL leg in a portfolio (e.g. the
+    # sell leg was rejected), fall back to another user who does have an executed SELL
+    # leg there, preferring one whose lot size matches the assigned user's. ----
+    lots_of = work.groupby(["Portfolio Name", "User ID"])["Lots"].max().to_dict()
+    sell_users = per_user_exit.groupby("Portfolio Name")["User ID"].apply(list).to_dict()
+    rank_of = {u: i for i, u in enumerate(ranked_users)}
+    replaced_rows = []
+    for p, u in list(user_of_portfolio.items()):
+        candidates = sell_users.get(p, [])
+        if not candidates or u in candidates:
+            continue
+        target_lots = lots_of.get((p, u))
+        new_u = min(
+            candidates,
+            key=lambda c: (target_lots is None or lots_of.get((p, c)) != target_lots, rank_of.get(c, len(rank_of))),
+        )
+        user_of_portfolio[p] = new_u
+        replaced_rows.append(
+            {
+                "Portfolio Name": p,
+                "Ranked User (no SELL leg executed)": u,
+                "Lots": target_lots,
+                "Replaced By": new_u,
+                "Replaced By Lots": lots_of.get((p, new_u)),
+                "Lots Match": lots_of.get((p, new_u)) == target_lots,
+            }
+        )
+
     with st.expander("How portfolios were assigned to a primary user"):
         st.dataframe(pd.DataFrame(assignment_rows), use_container_width=True)
+    if replaced_rows:
+        with st.expander(f"Users replaced because no SELL leg executed ({len(replaced_rows)})"):
+            st.dataframe(pd.DataFrame(replaced_rows), use_container_width=True)
 
     # ---- Look up each assigned user's PNL for that portfolio by summing their leg PNL
     # from the 'Legs' sheet (the Status-filtered `work` table built earlier already has
@@ -676,6 +721,12 @@ else:
     def lookup_own(mapping, row):
         return mapping.get((row["Portfolio Name"], row["Max Portfolio User ID"]), "-")
 
+    strategy_tag_of = (
+        work.dropna(subset=["Strategy Tag"])
+        .assign(**{"Strategy Tag": lambda d: d["Strategy Tag"].astype(str).str.strip()})
+        .groupby("Portfolio Name")["Strategy Tag"].first().to_dict()
+    )
+
     lead_cols = pd.DataFrame(
         {
             "Portfolio Name": combined["Portfolio Name"],
@@ -684,6 +735,7 @@ else:
             "Sqr off type": combined["Exit Type"],
             "Sqr off time": combined.apply(lambda r: lookup_own(own_exit_time, r), axis=1),
             "User ID": combined["Max Portfolio User ID"],
+            "Strategy Tag": combined["Portfolio Name"].map(strategy_tag_of).fillna("-"),
         }
     )
 
