@@ -114,6 +114,16 @@ with st.expander("Advanced: sheet & column mapping (auto-detected — override o
             cols,
             index=cols.index(guess_column(cols, ["PNL", "P&L", "PnL"])),
         )
+        _ppl_options = ["(none)"] + cols
+        _ppl_guess = next(
+            (c for c in cols if re.sub(r"[\s_]+", "", c.lower()) in ("pnlperlot", "p&lperlot", "pnl/lot")),
+            next((c for c in cols if "per lot" in c.lower() or "perlot" in c.lower()), "(none)"),
+        )
+        pnl_per_lot_col = st.selectbox(
+            "PNL Per Lot column (Legs sheet)",
+            _ppl_options,
+            index=_ppl_options.index(_ppl_guess),
+        )
         leg_id_col = st.selectbox(
             "Leg ID column",
             cols,
@@ -158,6 +168,12 @@ work = df[
 ].copy()
 work.columns = ["Portfolio Name", "User ID", "User Name", "Entry Time", "Exit Time", "Exit Type", "PNL", "Status", "Leg ID", "Tx", "Strategy Tag", "Lots"]
 work["Lots"] = pd.to_numeric(work["Lots"], errors="coerce")
+# PNL Per Lot comes straight from the Legs sheet column; if none is mapped, derive PNL / Lots.
+if pnl_per_lot_col != "(none)":
+    work["PNL Per Lot"] = pd.to_numeric(df.loc[work.index, pnl_per_lot_col], errors="coerce")
+else:
+    work["PNL Per Lot"] = pd.to_numeric(work["PNL"], errors="coerce") / work["Lots"].where(work["Lots"] != 0)
+work["PNL"] = pd.to_numeric(work["PNL"], errors="coerce")
 work = work.dropna(subset=["Portfolio Name", "User ID", "Entry Time", "Status"])
 
 
@@ -437,6 +453,8 @@ else:
     # Portfolio Name, User ID and PNL for every leg). ----
     leg_pnl_by_portfolio_user = work.groupby(["Portfolio Name", "User ID"])["PNL"].sum()
     pnl_lookup = leg_pnl_by_portfolio_user.to_dict()
+    # PNL Per Lot for the assigned user = sum of their legs' PNL Per Lot (same basis as PNL).
+    pnl_per_lot_lookup = work.groupby(["Portfolio Name", "User ID"])["PNL Per Lot"].sum(min_count=1).to_dict()
 
     pnl_rows = []
     # Include every eligible Legs portfolio, plus eligible MultiLeg portfolios.
@@ -445,9 +463,16 @@ else:
     for p in report_portfolios:
         u = user_of_portfolio.get(p)
         if u is None:
-            pnl_rows.append({"Portfolio Name": p, "Max Portfolio User ID": "-", "PnL": 0})
+            pnl_rows.append({"Portfolio Name": p, "Max Portfolio User ID": "-", "PnL": 0, "PnL Per Lot": 0})
         else:
-            pnl_rows.append({"Portfolio Name": p, "Max Portfolio User ID": u, "PnL": pnl_lookup.get((p, u), 0.0)})
+            pnl_rows.append(
+                {
+                    "Portfolio Name": p,
+                    "Max Portfolio User ID": u,
+                    "PnL": pnl_lookup.get((p, u), 0.0),
+                    "PnL Per Lot": pnl_per_lot_lookup.get((p, u), 0.0),
+                }
+            )
 
     pnl_result = pd.DataFrame(pnl_rows)
 
@@ -463,6 +488,7 @@ else:
     combined_missing_count = combined["_missing"].sum()
     combined[fill_cols_combined] = combined[fill_cols_combined].fillna("-")
     combined["PnL"] = combined["PnL"].fillna(0)
+    combined["PnL Per Lot"] = combined["PnL Per Lot"].fillna(0)
 
     # ---- Exit Type = the Max Portfolio User's own last leg (max Exit Time) Exit
     # Type for that portfolio — same user as Max Portfolio User ID / PnL, not End
@@ -490,7 +516,7 @@ else:
     combined = combined[
         [
             "Portfolio Name", "Start User ID", "Start Time", "End User ID", "End Time", "End User Exit Type",
-            "Max Portfolio User ID", "PnL", "Exit Type",
+            "Max Portfolio User ID", "PnL", "PnL Per Lot", "Exit Type",
         ]
     ]
 
@@ -731,6 +757,7 @@ else:
         {
             "Portfolio Name": combined["Portfolio Name"],
             "PNL": combined["PnL"],
+            "PNL Per Lot": combined["PnL Per Lot"],
             "Start Time": combined.apply(lambda r: lookup_own(own_start_time, r), axis=1),
             "Sqr off type": combined["Exit Type"],
             "Sqr off time": combined.apply(lambda r: lookup_own(own_exit_time, r), axis=1),
@@ -759,7 +786,7 @@ else:
     )
 
     combined = pd.concat([lead_cols, blank_cols, rest_cols], axis=1)
-    combined = combined.drop(columns=["PNL wise User ID", "PnL", "Exit Type"])
+    combined = combined.drop(columns=["PNL wise User ID", "PnL", "PnL Per Lot", "Exit Type"])
 
     st.subheader("Portfolio report — start/end time + PnL by primary user")
     if combined_missing_count:
